@@ -724,8 +724,10 @@ Required parameters are `armington_scale[product, destination]`,
 `cet_scale[product, origin]`, `cet_share[route]`,
 `cet_exponent[product, origin]`, `output_tax[product, origin]`,
 `delivery_wedge[route]`, `world_price[route]` for ROW routes, and
-`positive_lower`. An exponent of zero is represented exactly by its
-Cobb--Douglas limit; it is not approximated numerically. With the shared
+`positive_lower`. The Armington power exponent is less than one;
+zero is represented exactly by its Cobb--Douglas limit. The CET power
+exponent is `1 + 1/elasticity` for finite positive transformation elasticity,
+or `1` for infinite elasticity (perfect transformation). With the shared
 `:stock_change` inventory treatment, the signed inventory parameter keyed by
 the origin's model good is retained from gross output, so the CET
 transformation and bilateral flows equal `output - inventory_change`.
@@ -968,14 +970,14 @@ function JCGECore.build!(block::MultiRegionTradeBlock,
 
     for ((product, origin), routes) in supply
         good = block.goods[(product, origin)]
-        exponent = _trade_exponent(block.params, :cet_exponent, product, origin)
-        _positive_trade_param(block.params, :cet_scale, product, origin)
+        exponent = _required_trade_param(block.params, :cet_exponent, product, origin)
+        scale = _required_trade_param(block.params, :cet_scale, product, origin)
         output_tax = _required_trade_param(block.params, :output_tax, product, origin)
         1 + output_tax > 0 ||
             error("params.output_tax[$(product), $(origin)] must be greater than -1.")
-        for route in routes
-            _positive_trade_param(block.params, :cet_share, route.id)
-        end
+        shares = [_required_trade_param(block.params, :cet_share, route.id) for route in routes]
+        linear = _validate_cet_parameters(exponent, scale, shares;
+            context="$(block.name)[$(product), $(origin)]")
 
         ensure_var!(ctx, model, global_var(block.output_var, good); lower=lower)
         ensure_var!(ctx, model, global_var(block.output_price_var, good); lower=lower)
@@ -985,71 +987,33 @@ function JCGECore.build!(block::MultiRegionTradeBlock,
             EVar(block.output_var, Any[good]),
             ENeg(inventory_change),
         ])
-        if iszero(exponent)
-            transform = _cd_quantity_expr(
-                :cet_scale, :cet_share, block.flow_var, block.output_var,
-                product, origin, routes,
-            )
-            info = "output is the exact Cobb-Douglas limit of a multi-destination CET transformation"
-            tag = :cet_cobb_douglas
-        else
-            transform = _ces_quantity_expr(
-                :cet_scale, :cet_share, :cet_exponent, block.flow_var, block.output_var,
-                product, origin, routes,
-            )
-            info = "output is a multi-destination CET transformation of bilateral sales"
-            tag = :cet_quantity
-        end
-        transform = EEq(marketed_output, transform.rhs)
-        _register_multiregion_equation!(ctx, block, tag, product, origin;
+        exponent_expr = EParam(:cet_exponent, Any[product, origin])
+        scale_expr = EParam(:cet_scale, Any[product, origin])
+        share_exprs = [EParam(:cet_share, Any[route.id]) for route in routes]
+        quantities = [EVar(block.flow_var, Any[route.id]) for route in routes]
+        transform = _cet_quantity_expr(marketed_output, scale_expr, share_exprs,
+            quantities, exponent_expr; linear)
+        info = linear ? "output is a linear transformation of bilateral sales" :
+            "output is a multi-destination CET transformation of bilateral sales"
+        _register_multiregion_equation!(ctx, block, :cet_quantity, product, origin;
             info=_inventory_is_stock_change(block.inventory) ?
                 "marketed output net of signed inventory change is $(info)" : info,
             expr=transform,
             index_names=(:product, :origin),
             constraint=nothing)
 
+        output_price = EMul([
+            EAdd([EConst(1.0), EParam(:output_tax, Any[product, origin])]),
+            EVar(block.output_price_var, Any[good]),
+        ])
         for route in routes
-            allocation = if iszero(exponent)
-                EEq(
-                    EVar(block.flow_var, Any[route.id]),
-                    EMul([
-                        EParam(:cet_share, Any[route.id]),
-                        EAdd([EConst(1.0), EParam(:output_tax, Any[product, origin])]),
-                        EDiv(
-                            EVar(block.output_price_var, Any[good]),
-                            EVar(block.seller_price_var, Any[route.id]),
-                        ),
-                        marketed_output,
-                    ]),
-                )
-            else
-                EEq(
-                    EVar(block.flow_var, Any[route.id]),
-                    EMul([
-                        EPow(
-                            EDiv(
-                                EMul([
-                                    EPow(EParam(:cet_scale, Any[product, origin]),
-                                        EParam(:cet_exponent, Any[product, origin])),
-                                    EParam(:cet_share, Any[route.id]),
-                                    EAdd([EConst(1.0), EParam(:output_tax, Any[product, origin])]),
-                                    EVar(block.output_price_var, Any[good]),
-                                ]),
-                                EVar(block.seller_price_var, Any[route.id]),
-                            ),
-                            EDiv(
-                                EConst(1.0),
-                                EAdd([EConst(1.0), ENeg(EParam(:cet_exponent, Any[product, origin]))]),
-                            ),
-                        ),
-                        marketed_output,
-                    ]),
-                )
-            end
-            _register_multiregion_equation!(ctx, block,
-                iszero(exponent) ? :cet_allocation_cobb_douglas : :cet_allocation,
-                route.id;
-                info="bilateral sales follow the CET first-order allocation condition",
+            allocation = _cet_allocation_expr(EVar(block.flow_var, Any[route.id]),
+                marketed_output, EVar(block.seller_price_var, Any[route.id]),
+                output_price, scale_expr, EParam(:cet_share, Any[route.id]),
+                exponent_expr; linear)
+            _register_multiregion_equation!(ctx, block, :cet_allocation, route.id;
+                info=linear ? "declared destinations have equal marginal revenues under perfect transformation" :
+                    "bilateral sales follow the CET first-order allocation condition",
                 expr=allocation,
                 index_names=(:route,),
                 constraint=nothing)

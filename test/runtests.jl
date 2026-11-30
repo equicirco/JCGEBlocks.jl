@@ -3,6 +3,7 @@ using JuMP
 using JCGEBlocks
 using JCGECore
 using JCGERuntime
+import Ipopt
 
 function contains_expression_reference(expr, reference_type, name::Symbol)
     expr isa reference_type && return getfield(expr, :name) == name
@@ -388,7 +389,7 @@ end
             :g_r1_r1 => 0.6, :g_r1_r2 => 0.2, :g_r1_row => 0.2,
             :g_r2_r1 => 0.3, :g_r2_r2 => 0.7,
         ),
-        cet_exponent = Dict((:g, :r1) => 0.0, (:g, :r2) => 0.3),
+        cet_exponent = Dict((:g, :r1) => 1.0, (:g, :r2) => 1.5),
         output_tax = Dict((:g, :r1) => 0.0, (:g, :r2) => 0.0),
         delivery_wedge = Dict(route.id => 1.0 for route in routes),
         world_price = Dict(:g_row_r1 => 1.0, :g_r1_row => 1.0),
@@ -422,7 +423,7 @@ end
     JCGERuntime.compile_equations!(ctx; params=params, closure=spec.closure)
     @test haskey(ctx.variables, :T_g_r1_r2)
     @test haskey(ctx.variables, :FSAV_r1)
-    @test count(eq -> eq.tag == :cet_cobb_douglas, ctx.equations) == 1
+    @test count(eq -> eq.tag == :cet_quantity, ctx.equations) == 2
     @test count(eq -> eq.tag == :armington_cobb_douglas, ctx.equations) == 1
     @test count(eq -> eq.tag == :regional_external_balance, ctx.equations) == 2
     @test count(eq -> eq.tag == :regional_investment_funding, ctx.equations) == 2
@@ -467,7 +468,7 @@ end
             :g_r1_r1 => 0.6, :g_r1_r2 => 0.4,
             :g_r2_r1 => 0.3, :g_r2_r2 => 0.7,
         ),
-        cet_exponent = Dict((:g, :r1) => 0.0, (:g, :r2) => 0.0),
+        cet_exponent = Dict((:g, :r1) => 1.5, (:g, :r2) => 1.5),
         output_tax = Dict((:g, :r1) => 0.0, (:g, :r2) => 0.0),
         delivery_wedge = Dict(route.id => 1.0 for route in routes),
         world_price = Dict{Symbol,Float64}(),
@@ -528,7 +529,7 @@ end
             :g_r1_r1 => 0.6, :g_r1_r2 => 0.4,
             :g_r2_r1 => 0.3, :g_r2_r2 => 0.7,
         ),
-        cet_exponent = Dict((:g, :r1) => 0.0, (:g, :r2) => 0.0),
+        cet_exponent = Dict((:g, :r1) => 1.5, (:g, :r2) => 1.5),
         output_tax = Dict((:g, :r1) => 0.0, (:g, :r2) => 0.0),
         delivery_wedge = Dict(route.id => 1.0 for route in routes),
         world_price = Dict{Symbol,Float64}(),
@@ -559,7 +560,7 @@ end
 
     stock = multiregion_inventory_context(JCGEBlocks.inventory_treatment(:stock_change))
     stock_market = first(filter(eq -> eq.tag == :regional_composite_market, stock.equations))
-    stock_trade = first(filter(eq -> eq.tag == :cet_cobb_douglas, stock.equations))
+    stock_trade = first(filter(eq -> eq.tag == :cet_quantity, stock.equations))
     stock_pool = first(filter(eq -> eq.tag == :regional_investment_spending, stock.equations))
     @test !contains_expression_reference(stock_market.payload.expr, JCGECore.EParam, :inventory_change)
     @test contains_expression_reference(stock_trade.payload.expr, JCGECore.EParam, :inventory_change)
@@ -567,7 +568,7 @@ end
 
     marketed = multiregion_inventory_context(JCGEBlocks.inventory_treatment(:marketed_demand))
     marketed_market = first(filter(eq -> eq.tag == :regional_composite_market, marketed.equations))
-    marketed_trade = first(filter(eq -> eq.tag == :cet_cobb_douglas, marketed.equations))
+    marketed_trade = first(filter(eq -> eq.tag == :cet_quantity, marketed.equations))
     marketed_pool = first(filter(eq -> eq.tag == :regional_investment_spending, marketed.equations))
     @test contains_expression_reference(marketed_market.payload.expr, JCGECore.EParam, :inventory_change)
     @test !contains_expression_reference(marketed_trade.payload.expr, JCGECore.EParam, :inventory_change)
@@ -600,7 +601,7 @@ end
         dstr = Dict(:g => 0.1),
         at = Dict(:g => 1.0),
         gamma = Dict(:g => 0.5),
-        rhot = Dict(:g => 0.0),
+        rhot = Dict(:g => 1.5),
         depr = Dict(:a => 0.1),
         kio = Dict(:a => 1.0),
         imat = Dict((:a, :a) => 1.0),
@@ -793,7 +794,7 @@ end
         theta = Dict(:g1 => 1.0, :g2 => 1.0),
         xie = Dict(:g1 => 0.5, :g2 => 0.5),
         xid = Dict(:g1 => 0.5, :g2 => 0.5),
-        phi = Dict(:g1 => 0.5, :g2 => 0.5),
+        phi = Dict(:g1 => 1.5, :g2 => 1.5),
         tau_z = Dict(:g1 => 0.1, :g2 => 0.1),
     )
     block = JCGEBlocks.TransformationCETBlock(:cet, Symbol[], params)
@@ -803,6 +804,149 @@ end
     JCGECore.build!(block, ctx, spec)
     @test !isempty(ctx.variables)
     @test !isempty(ctx.equations)
+end
+
+@testset "JCGEBlocks CET calibration and price responses" begin
+    function cet_context(kind, exponent; scale=2.0, share=0.5,
+        export_price=1.0, mode=:marketed_demand, inventory_change=0.0, mcp=false)
+        sets = JCGECore.Sets([:g], [:a], [:lab], [:hh])
+        mappings = JCGECore.Mappings(Dict(:a => :g))
+        inventory = JCGEBlocks.inventory_treatment(mode)
+        if kind == :transformation
+            params = (theta=Dict(:g => scale), xie=Dict(:g => share),
+                xid=Dict(:g => 1 - share), phi=Dict(:g => exponent),
+                tau_z=Dict(:g => 0.2))
+            block = JCGEBlocks.transformation(:cet, [:g], params)
+            variables = (output=:Z_g, exports=:E_g, domestic=:D_g,
+                export_price=:pe_g, domestic_price=:pd_g, producer_price=:pz_g)
+        elseif kind == :cet_xxd_e
+            params = (at=Dict(:g => scale), gamma=Dict(:g => share),
+                rhot=Dict(:g => exponent), traded=[:g], mcp=mcp)
+            block = JCGEBlocks.cet_xxd_e(:cet, [:g], params; inventory)
+            variables = (output=:xd_g, exports=:e_g, domestic=:xxd_g,
+                export_price=:pe_g, domestic_price=:pd_g, producer_price=:px_g)
+        else
+            routes = [JCGEBlocks.trade_route(:export, :g, :r, :ROW),
+                JCGEBlocks.trade_route(:home, :g, :r, :r)]
+            params = (
+                cet_scale=Dict((:g, :r) => scale),
+                cet_share=Dict(:export => share, :home => 1 - share),
+                cet_exponent=Dict((:g, :r) => exponent),
+                output_tax=Dict((:g, :r) => 0.2),
+                armington_scale=Dict((:g, :r) => 1.0),
+                armington_share=Dict(:home => 1.0),
+                armington_exponent=Dict((:g, :r) => 0.5),
+                world_price=Dict(:export => export_price),
+                delivery_wedge=Dict(:export => 1.0, :home => 1.0),
+                inventory_change=Dict(:g => inventory_change),
+                positive_lower=1.0e-8,
+            )
+            block = JCGEBlocks.multiregion_trade(:cet, [:r], routes,
+                Dict((:g, :r) => :g); inventory, params)
+            variables = (output=:Z_g, exports=:T_export, domestic=:T_home,
+                export_price=:pS_export, domestic_price=:pS_home, producer_price=:pz_g)
+        end
+        spec = JCGECore.RunSpec("CETTest", JCGECore.ModelSpec(Any[block], sets, mappings),
+            JCGECore.ClosureSpec(:W), JCGECore.ScenarioSpec(:baseline, Dict{Symbol,Any}()))
+        ctx = JCGERuntime.KernelContext(model=JuMP.Model())
+        JCGECore.build!(block, ctx, spec)
+        for variable in values(ctx.variables)
+            JuMP.set_start_value(variable, 1.0)
+        end
+        JuMP.set_start_value(ctx.variables[variables.exports], 5.0)
+        JuMP.set_start_value(ctx.variables[variables.domestic], 5.0)
+        JCGERuntime.compile_equations!(ctx; compile_objective=false)
+        return (; ctx, variables, params, kind, exponent, inventory_change, mode)
+    end
+
+    function solve_cet(kind, exponent; domestic_quantity=5.0, kwargs...)
+        case = cet_context(kind, exponent; kwargs...)
+        (; ctx, variables) = case
+        JuMP.set_optimizer(ctx.model, JuMP.optimizer_with_attributes(Ipopt.Optimizer,
+            "print_level" => 0, "sb" => "yes", "tol" => 1.0e-10))
+        gross_output = 10.0 + (kind != :transformation && case.mode == :stock_change ?
+            case.inventory_change : 0.0)
+        JuMP.fix(ctx.variables[variables.output], gross_output; force=true)
+        if kind == :multiregion_trade
+            if !isone(exponent)
+                JuMP.fix(ctx.variables[:pq_g], 1.0; force=true)
+            end
+        else
+            price = get(kwargs, :export_price, 1.0)
+            JuMP.fix(ctx.variables[variables.export_price], price; force=true)
+            if !isone(exponent)
+                JuMP.fix(ctx.variables[variables.domestic_price], 1.0; force=true)
+            end
+            kind == :cet_xxd_e && JuMP.fix(ctx.variables[:px_g], 1.0; force=true)
+        end
+        if haskey(ctx.variables, :dst_g)
+            JuMP.fix(ctx.variables[:dst_g], case.inventory_change; force=true)
+        end
+        if isone(exponent)
+            # A separate demand condition selects an allocation at the common
+            # marginal revenue; the linear CET does not fix destination shares.
+            JuMP.fix(ctx.variables[variables.domestic], domestic_quantity; force=true)
+        end
+        JuMP.@objective(ctx.model, Min, 0.0)
+        JuMP.optimize!(ctx.model)
+        @test JuMP.termination_status(ctx.model) in (JuMP.MOI.OPTIMAL, JuMP.MOI.LOCALLY_SOLVED)
+        @test JuMP.primal_status(ctx.model) == JuMP.MOI.FEASIBLE_POINT
+        violations = JuMP.primal_feasibility_report(ctx.model; atol=0.0)
+        @test maximum(values(violations); init=0.0) <= 1.0e-7
+        JCGERuntime.evaluate_residuals!(ctx)
+        @test maximum(abs(eq.payload.residual) for eq in ctx.equations) <= 1.0e-7
+        return (; case..., exports=JuMP.value(ctx.variables[variables.exports]),
+            domestic=JuMP.value(ctx.variables[variables.domestic]))
+    end
+
+    kinds = (:transformation, :cet_xxd_e, :multiregion_trade)
+    for kind in kinds
+        @testset "$(kind)" begin
+            baseline = solve_cet(kind, 1.5)
+            @test isapprox(baseline.exports, 5.0; atol=1.0e-7)
+            @test isapprox(baseline.domestic, 5.0; atol=1.0e-7)
+            if kind != :cet_xxd_e
+                @test isapprox(JuMP.value(baseline.ctx.variables[baseline.variables.producer_price]),
+                    1 / 1.2; atol=1.0e-7)
+            end
+            higher_price = solve_cet(kind, 1.5; export_price=1.1)
+            @test higher_price.exports > baseline.exports
+            @test higher_price.domestic < baseline.domestic
+            @test isapprox(higher_price.exports / higher_price.domestic, 1.1^2; atol=1.0e-7)
+            more_elastic = solve_cet(kind, 1.25; export_price=1.1)
+            @test isapprox(more_elastic.exports / more_elastic.domestic, 1.1^4; atol=1.0e-7)
+
+            for domestic_quantity in (3.0, 7.0)
+                linear = solve_cet(kind, 1.0; domestic_quantity)
+                @test isapprox(linear.exports, 10.0 - domestic_quantity; atol=1.0e-7)
+                @test isapprox(JuMP.value(linear.ctx.variables[linear.variables.domestic_price]),
+                    1.0; atol=1.0e-7)
+            end
+            weighted = solve_cet(kind, 1.0; share=0.6, export_price=1.2)
+            @test isapprox(JuMP.value(weighted.ctx.variables[weighted.variables.domestic_price]),
+                0.8; atol=1.0e-7)
+            for exponent in (-Inf, -1.0, 0.0, 0.5, Inf, NaN)
+                @test_throws ArgumentError cet_context(kind, exponent)
+            end
+            for scale in (0.0, -1.0, Inf, NaN)
+                @test_throws ArgumentError cet_context(kind, 1.5; scale)
+            end
+            for share in (0.0, 1.0, NaN)
+                @test_throws ArgumentError cet_context(kind, 1.5; share)
+            end
+        end
+    end
+
+    for kind in (:cet_xxd_e, :multiregion_trade), exponent in (1.0, 1.5)
+        stocked = solve_cet(kind, exponent; mode=:stock_change, inventory_change=2.0)
+        @test isapprox(stocked.exports + stocked.domestic, 10.0; atol=1.0e-7)
+    end
+    for exponent in (1.0, 1.5)
+        mcp = cet_context(:cet_xxd_e, exponent; mcp=true)
+        @test all(eq -> haskey(eq.payload, :mcp_var), mcp.ctx.equations)
+        @test all(eq -> JuMP.constraint_object(eq.payload.constraint).set isa JuMP.MOI.Complements,
+            mcp.ctx.equations)
+    end
 end
 
 @testset "JCGEBlocks.ClosureBlock" begin

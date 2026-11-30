@@ -10,6 +10,15 @@ Removed: For features removed in this release.
 Fixed: For any bug fixes.
 Security: For vulnerabilities.
 
+## [0.1.8] - 2026-11-30
+### Fixed
+- Share CET validation and equation construction across domestic/export,
+  explicit domestic/export, and multi-region trade transformations.
+- Accept valid finite CET power exponents above one and represent perfect
+  transformation exactly at exponent one; reject CES-style CET inputs.
+- Add solver-backed tests of calibration, destination-price responses,
+  tax adjustments, inventory accounting, and the linear limit.
+
 ## [0.1.7] - 2026-07-17
 ### Added
 - Domain- and unit-agnostic auxiliary-quantity blocks for data-driven links,

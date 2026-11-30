@@ -140,8 +140,29 @@ The same treatment can be supplied to the single-region `absorption_sales`,
 
 All regional mappings, trade routes, elasticities, calibrated shares, prices,
 and delivery factors are model inputs; the package provides no numerical
-defaults. A zero Armington or CET exponent is represented exactly as the
+defaults. A zero Armington exponent is represented exactly as the
 Cobb--Douglas limit.
+
+## CET transformations
+
+`transformation`, `cet_xxd_e`, and the supply side of `multiregion_trade`
+use the same CET parameter validation and equation construction. Their
+parameters `phi`, `rhot`, and `cet_exponent`, respectively, are **power
+exponents**, rather than transformation elasticities. For elasticity
+`psi > 0`, supply the exponent `1 + 1/psi`: elasticity 2 therefore requires
+exponent 1.5. CES-style exponents below 1 are rejected.
+
+For infinite transformation elasticity, supply exponent **1**, not `Inf`.
+The blocks then emit a linear quantity transformation and marginal-revenue
+equalities for the declared active outputs, without divisions by `1 - exponent`.
+Other model equations determine the allocation between equally profitable
+destinations; the transformation alone does not impose fixed sales shares.
+Scale and output-share parameters must be finite and strictly positive.
+
+The linear equations retain the supplied scale and shares. Destination prices
+are equal when the products of scale and share are equal; otherwise those
+coefficients express the conversion between the output units. Output-tax
+adjustments and the selected inventory treatment also apply in the linear case.
 
 ## Closure conditions
 

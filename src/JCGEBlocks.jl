@@ -700,6 +700,10 @@ CET transformation between domestic supply and exports.
 
 Parameters:
 - `xie`, `xid`, `theta`, `phi`, `tau_z`
+
+`phi` is the CET power exponent: `1 + 1/elasticity` for a finite positive
+transformation elasticity. Set `phi = 1` for perfect transformation. Scales
+and shares of the declared outputs must be finite and positive.
 """
 transformation(name::Symbol, commodities::Vector{Symbol}, params::NamedTuple) =
     TransformationCETBlock(name, commodities, params)
@@ -916,6 +920,10 @@ armington_m_xxd(name::Symbol, commodities::Vector{Symbol}, params::NamedTuple) =
     cet_xxd_e(name, commodities; params)
 
 CET block with explicit domestic/export split.
+
+`rhot` is the CET power exponent: `1 + 1/elasticity` for a finite positive
+transformation elasticity, or `1` for perfect transformation. `at` must be
+finite and positive, and `gamma` must lie strictly between zero and one.
 """
 function cet_xxd_e(name::Symbol, commodities::Vector{Symbol}, params::NamedTuple;
     inventory::InventoryTreatment=InventoryTreatment(:marketed_demand))
@@ -3766,73 +3774,38 @@ function JCGECore.build!(block::TransformationCETBlock, ctx::JCGERuntime.KernelC
         phi_i = JCGECore.getparam(block.params, :phi, i)
         tau_z_i = JCGECore.getparam(block.params, :tau_z, i)
 
+        linear = _validate_cet_parameters(phi_i, theta_i, (xie_i, xid_i);
+            context="$(block.name)[$(i)]")
+        exponent = EParam(:phi, Any[EIndex(:i)])
+        scale = EParam(:theta, Any[EIndex(:i)])
+        shares = [EParam(:xie, Any[EIndex(:i)]), EParam(:xid, Any[EIndex(:i)])]
+        quantities = [EVar(:E, Any[EIndex(:i)]), EVar(:D, Any[EIndex(:i)])]
+        output = EVar(:Z, Any[EIndex(:i)])
+        output_price = EMul([
+            EAdd([EConst(1.0), EParam(:tau_z, Any[EIndex(:i)])]),
+            EVar(:pz, Any[EIndex(:i)]),
+        ])
+
         constraint = nothing
-        expr = EEq(
-            EVar(:Z, Any[EIndex(:i)]),
-            EMul([
-                EParam(:theta, Any[EIndex(:i)]),
-                EPow(
-                    EAdd([
-                        EMul([
-                            EParam(:xie, Any[EIndex(:i)]),
-                            EPow(EVar(:E, Any[EIndex(:i)]), EParam(:phi, Any[EIndex(:i)])),
-                        ]),
-                        EMul([
-                            EParam(:xid, Any[EIndex(:i)]),
-                            EPow(EVar(:D, Any[EIndex(:i)]), EParam(:phi, Any[EIndex(:i)])),
-                        ]),
-                    ]),
-                    EDiv(EConst(1.0), EParam(:phi, Any[EIndex(:i)])),
-                ),
-            ]),
-        )
+        expr = _cet_quantity_expr(output, scale, shares, quantities, exponent; linear)
         register_eq!(ctx, block, :eqZ, i;
-            info="Z[i] == theta[i]*(xie*E^phi + xid*D^phi)^(1/phi)",
+            info=linear ? "Z[i] == theta[i]*(xie*E + xid*D)" :
+                "Z[i] == theta[i]*(xie*E^phi + xid*D^phi)^(1/phi)",
             expr=expr, index_names=(:i,), constraint=constraint)
 
         constraint = nothing
-        ratio_e = EDiv(
-            EMul([
-                EPow(EParam(:theta, Any[EIndex(:i)]), EParam(:phi, Any[EIndex(:i)])),
-                EParam(:xie, Any[EIndex(:i)]),
-                EAdd([EConst(1.0), EParam(:tau_z, Any[EIndex(:i)])]),
-                EVar(:pz, Any[EIndex(:i)]),
-            ]),
-            EVar(:pe, Any[EIndex(:i)]),
-        )
-        expr = EEq(
-            EVar(:E, Any[EIndex(:i)]),
-            EMul([
-                EPow(
-                    ratio_e,
-                    EDiv(EConst(1.0), EAdd([EConst(1.0), ENeg(EParam(:phi, Any[EIndex(:i)]))])),
-                ),
-                EVar(:Z, Any[EIndex(:i)]),
-            ]),
-        )
-        register_eq!(ctx, block, :eqE, i; info="E[i] == (...) * Z[i]", expr=expr, index_names=(:i,), constraint=constraint)
+        expr = _cet_allocation_expr(quantities[1], output, EVar(:pe, Any[EIndex(:i)]),
+            output_price, scale, shares[1], exponent; linear)
+        register_eq!(ctx, block, :eqE, i;
+            info=linear ? "theta[i]*xie[i]*(1+tau_z[i])*pz[i] == pe[i]" : "E[i] == (...) * Z[i]",
+            expr=expr, index_names=(:i,), constraint=constraint)
 
         constraint = nothing
-        ratio_d = EDiv(
-            EMul([
-                EPow(EParam(:theta, Any[EIndex(:i)]), EParam(:phi, Any[EIndex(:i)])),
-                EParam(:xid, Any[EIndex(:i)]),
-                EAdd([EConst(1.0), EParam(:tau_z, Any[EIndex(:i)])]),
-                EVar(:pz, Any[EIndex(:i)]),
-            ]),
-            EVar(:pd, Any[EIndex(:i)]),
-        )
-        expr = EEq(
-            EVar(:D, Any[EIndex(:i)]),
-            EMul([
-                EPow(
-                    ratio_d,
-                    EDiv(EConst(1.0), EAdd([EConst(1.0), ENeg(EParam(:phi, Any[EIndex(:i)]))])),
-                ),
-                EVar(:Z, Any[EIndex(:i)]),
-            ]),
-        )
-        register_eq!(ctx, block, :eqDs, i; info="D[i] == (...) * Z[i]", expr=expr, index_names=(:i,), constraint=constraint)
+        expr = _cet_allocation_expr(quantities[2], output, EVar(:pd, Any[EIndex(:i)]),
+            output_price, scale, shares[2], exponent; linear)
+        register_eq!(ctx, block, :eqDs, i;
+            info=linear ? "theta[i]*xid[i]*(1+tau_z[i])*pz[i] == pd[i]" : "D[i] == (...) * Z[i]",
+            expr=expr, index_names=(:i,), constraint=constraint)
     end
 
     return nothing
@@ -4952,6 +4925,12 @@ function JCGECore.build!(block::CETXXDEBlock, ctx::JCGERuntime.KernelContext, sp
         at_i = JCGECore.getparam(block.params, :at, i)
         gamma_i = JCGECore.getparam(block.params, :gamma, i)
         rhot_i = JCGECore.getparam(block.params, :rhot, i)
+        linear = _validate_cet_parameters(rhot_i, at_i, (gamma_i, 1 - gamma_i);
+            context="$(block.name)[$(i)]")
+        exponent = EParam(:rhot, Any[EIndex(:i)])
+        shares = [EParam(:gamma, Any[EIndex(:i)]),
+            EAdd([EConst(1.0), ENeg(EParam(:gamma, Any[EIndex(:i)]))])]
+        quantities = [EVar(:e, Any[EIndex(:i)]), EVar(:xxd, Any[EIndex(:i)])]
         marketed_output = if _inventory_is_stock_change(block.inventory)
             ensure_var!(ctx, model, global_var(:dst, i))
             EAdd([
@@ -4963,54 +4942,27 @@ function JCGECore.build!(block::CETXXDEBlock, ctx::JCGERuntime.KernelContext, sp
         end
 
         constraint = nothing
-        expr = EEq(
-            marketed_output,
-            EMul([
-                EParam(:at, Any[EIndex(:i)]),
-                EPow(
-                    EAdd([
-                        EMul([
-                            EParam(:gamma, Any[EIndex(:i)]),
-                            EPow(EVar(:e, Any[EIndex(:i)]), EParam(:rhot, Any[EIndex(:i)])),
-                        ]),
-                        EMul([
-                            EAdd([EConst(1.0), ENeg(EParam(:gamma, Any[EIndex(:i)]))]),
-                            EPow(EVar(:xxd, Any[EIndex(:i)]), EParam(:rhot, Any[EIndex(:i)])),
-                        ]),
-                    ]),
-                    EDiv(EConst(1.0), EParam(:rhot, Any[EIndex(:i)])),
-                ),
-            ]),
-        )
+        expr = _cet_quantity_expr(marketed_output, EParam(:at, Any[EIndex(:i)]),
+            shares, quantities, exponent; linear)
         mcp_var = mcp ? EVar(:px, Any[EIndex(:i)]) : nothing
         JCGERuntime.register_equation!(ctx; tag=:cet, block=block.name,
             payload=(indices=(i,), params=_payload_params(block), index_names=(:i,),
-                info=_inventory_is_stock_change(block.inventory) ?
+                info=linear ? "marketed output = at*(gamma*e + (1-gamma)*xxd)" :
+                    _inventory_is_stock_change(block.inventory) ?
                     "xd-dst = at*(gamma*e^rhot + (1-gamma)*xxd^rhot)^(1/rhot)" :
                     "xd = at*(gamma*e^rhot + (1-gamma)*xxd^rhot)^(1/rhot)",
                 expr=expr, constraint=constraint, mcp_var=mcp_var))
 
         constraint = nothing
-        expr = EEq(
-            EDiv(EVar(:e, Any[EIndex(:i)]), EVar(:xxd, Any[EIndex(:i)])),
-            EPow(
-                EDiv(
-                    EMul([
-                        EVar(:pe, Any[EIndex(:i)]),
-                        EAdd([EConst(1.0), ENeg(EParam(:gamma, Any[EIndex(:i)]))]),
-                    ]),
-                    EMul([
-                        EVar(:pd, Any[EIndex(:i)]),
-                        EParam(:gamma, Any[EIndex(:i)]),
-                    ]),
-                ),
-                EDiv(EConst(1.0), EAdd([EParam(:rhot, Any[EIndex(:i)]), ENeg(EConst(1.0))])),
-            ),
-        )
+        expr = _cet_relative_allocation_expr(quantities[1], quantities[2],
+            EVar(:pe, Any[EIndex(:i)]), EVar(:pd, Any[EIndex(:i)]),
+            shares[1], shares[2], exponent; linear)
         mcp_var = mcp ? EVar(:e, Any[EIndex(:i)]) : nothing
         JCGERuntime.register_equation!(ctx; tag=:esupply, block=block.name,
             payload=(indices=(i,), params=_payload_params(block), index_names=(:i,),
-                info="e/xxd = (pe/pd*(1-gamma)/gamma)^(1/(rhot-1))", expr=expr, constraint=constraint, mcp_var=mcp_var))
+                info=linear ? "pd*gamma = pe*(1-gamma)" :
+                    "e/xxd = (pe/pd*(1-gamma)/gamma)^(1/(rhot-1))",
+                expr=expr, constraint=constraint, mcp_var=mcp_var))
     end
     return nothing
 end
@@ -5830,6 +5782,7 @@ function rerun!(spec::JCGECore.RunSpec; from, optimizer=nothing,
     return JCGERuntime.run!(spec2; optimizer=optimizer, dataset_id=dataset_id, tol=tol, description=description)
 end
 
+include("cet.jl")
 include("multiregion.jl")
 include("quantities.jl")
 

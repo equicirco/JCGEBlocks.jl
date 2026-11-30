@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 title: JCGEBlocks.jl - Reusable CGE blocks for JCGE.
 message: >-
-  v0.1.7 - Adds generic auxiliary-quantity links, transformations, balances, and capacity constraints.
+  v0.1.8 - Corrects CET validation and adds exact perfect-transformation limits.
 type: software
 doi: 10.5281/zenodo.18290873
 authors:
